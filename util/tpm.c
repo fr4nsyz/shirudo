@@ -26,6 +26,7 @@
 #define EK_CERT_NV_RSA		0x01C00002u
 #define EK_CERT_NV_ECC		0x01C0000Au
 #define NV_READ_CHUNK		512u
+#define PCR_READ_CHUNK		8u
 
 /* Reads without an authorization handle require an audit session for HMACs. */
 static int session_start(struct tpm *t, TPM2_SE type, ESYS_TR *session)
@@ -233,31 +234,84 @@ static void pcr_selection(__u32 mask, TPML_PCR_SELECTION *sel)
 	sel->pcrSelections[0].pcrSelect[2] = (__u8)(mask >> 16);
 }
 
-int tpm_pcr_read(struct tpm *t, __u32 pcr,
-		 __u8 out[32])
+static int pcr_read_chunk(struct tpm *t, __u32 mask,
+			  __u8 out[24][TPM_DIGEST_LEN])
 {
 	TPML_PCR_SELECTION sel;
 	TPML_DIGEST *values = NULL;
-	UINT32 counter;
+	UINT32 counter, requested = 0, i, n;
 	TSS2_RC ret;
+	int err = 0;
 
-	if (pcr >= 24)
-		return -EINVAL;
-	pcr_selection(1u << pcr, &sel);
+	for (i = 0; i < 24; i++)
+		requested += !!(mask & (1u << i));
+	pcr_selection(mask, &sel);
 	ret = Esys_PCR_Read(t->esys, t->session, ESYS_TR_NONE, ESYS_TR_NONE,
 			    &sel, &counter, NULL, &values);
 	if (ret != TSS2_RC_SUCCESS) {
-		pr_err("tpm: PCR_Read(%u): rc=0x%08x", pcr, (__u32)ret);
+		pr_err("tpm: PCR_Read(0x%06x): rc=0x%08x", mask, (__u32)ret);
 		return -EIO;
 	}
-	if (values->count != 1 || values->digests[0].size != 32) {
-		pr_err("tpm: PCR %u has no SHA-256 bank", pcr);
-		Esys_Free(values);
-		return -ENOENT;
+	if (values->count != requested) {
+		pr_err("tpm: PCR_Read(0x%06x) returned %u of %u PCRs",
+		       mask, values->count, requested);
+		err = -EPROTO;
+		goto out;
 	}
-	memcpy(out, values->digests[0].buffer, 32);
+	for (i = 0, n = 0; i < 24; i++) {
+		if (!(mask & (1u << i)))
+			continue;
+		if (values->digests[n].size != TPM_DIGEST_LEN) {
+			pr_err("tpm: PCR %u has no SHA-256 bank", i);
+			err = -ENOENT;
+			goto out;
+		}
+		memcpy(out[i], values->digests[n].buffer, TPM_DIGEST_LEN);
+		n++;
+	}
+out:
 	Esys_Free(values);
+	return err;
+}
+
+int tpm_pcr_read_mask(struct tpm *t, __u32 mask,
+		      __u8 out[24][TPM_DIGEST_LEN])
+{
+	__u32 remaining = mask, chunk;
+	int err;
+
+	if (!mask || (mask & ~0x00FFFFFFu))
+		return -EINVAL;
+	while (remaining) {
+		UINT32 i, count = 0;
+
+		chunk = 0;
+		for (i = 0; i < 24 && count < PCR_READ_CHUNK; i++) {
+			if (!(remaining & (1u << i)))
+				continue;
+			chunk |= 1u << i;
+			remaining &= ~(1u << i);
+			count++;
+		}
+		err = pcr_read_chunk(t, chunk, out);
+		if (err)
+			return err;
+	}
 	return 0;
+}
+
+int tpm_pcr_read(struct tpm *t, __u32 pcr,
+		 __u8 out[TPM_DIGEST_LEN])
+{
+	__u8 values[24][TPM_DIGEST_LEN] = {};
+	int ret;
+
+	if (pcr >= 24)
+		return -EINVAL;
+	ret = tpm_pcr_read_mask(t, 1u << pcr, values);
+	if (!ret)
+		memcpy(out, values[pcr], TPM_DIGEST_LEN);
+	return ret;
 }
 
 int tpm_pcr_extend(struct tpm *t, __u32 pcr,
